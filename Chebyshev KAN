@@ -44,6 +44,12 @@ CONFIG: Dict[str, Any] = {}
 DEVICE = torch.device("cpu")
 INPUT_FOLDER = Path(".")
 OUTPUT_DIR = Path(".")
+
+# ======================  用户配置区域  ======================
+INPUT_FOLDER = Path(os.getenv("SSA_CKAN_INPUT", r"D:\data\RS_LST\ML_merged_1216"))
+OUTPUT_DIR = Path(os.getenv("SSA_CKAN_OUTPUT", r"D:\data\test\TEST12.22_KAN_SSA_PhysV2_2_Merged"))
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
 SAVE_MODELS = True
 TARGET_COL = ""
 FEATURE_COLS: List[str] = []
