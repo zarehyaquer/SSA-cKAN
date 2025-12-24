@@ -1,35 +1,26 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-ET0 建模专用 - Chebyshev KAN (SSA 优化版 - 物理一致性约束 | Phys-Aware SSA v2.2 - MERGED)
----------------------------------------------------------------------------------------------
-合并策略：以 2.py 为主干 + 使用 1.py 的 PDP 向量化（按特征大 batch 一次预测）
+ET0 建模专用 - Chebyshev KAN (SSA 优化版 - 物理一致性约束 | Config-driven)
+---------------------------------------------------------------------------
+在原 Chebyshev KAN_SSA.py 基础上做最小侵入的“配置文件驱动”改造：
+- 所有关键参数从 YAML 读取（路径/特征/SSA/物理约束/训练参数）
+- 逻辑不变：baseline阈值估计 -> quick monotonic check -> PDP 物理硬约束 + 软惩罚 -> final train -> final physical check
 
-保留（来自 2.py）:
-1) 轻量 baseline 阈值估计（小网络+早停）
-2) 快速单调性检查（QUICK_CHECK）
-3) 背景样本缓存（避免重复采样）
-4) 内存管理优化（finally 清理 + CUDA synchronize）
-5) 最终物理一致性复核 + checkpoint/CSV 输出
-
-替换/增强（来自 1.py）:
-- PDP 计算改为按特征向量化：每个特征一次构造 (grid_n * bg_max) 输入，predict 一次，显著提速且峰值内存更可控
-
-说明：
-- 本脚本仍然使用 log10 搜索 lr/wd/l1；
-- 仍然强制 h2 <= h1；
-- fitness：quick check -> full PDP -> 物理硬门槛 + 软惩罚。
+本版新增：
+1) 保存逐样本预测值（支持 train/val/test 任意组合，默认仅 test）
+2) 新增 CC (Pearson correlation coefficient) 指标输出与汇总
 """
 
-import os
+import argparse
 import warnings
 from pathlib import Path
 from typing import Dict, Tuple, List, Optional, Any
 
-import yaml
 import numpy as np
 import pandas as pd
 import torch
+import yaml
 from sklearn.preprocessing import MinMaxScaler
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 
@@ -40,58 +31,45 @@ from cKAN_core_ET0_tuned import KANRegressor
 
 warnings.filterwarnings("ignore")
 
-CONFIG: Dict[str, Any] = {}
-DEVICE = torch.device("cpu")
-INPUT_FOLDER = Path(".")
-OUTPUT_DIR = Path(".")
 
-# ======================  用户配置区域  ======================
-INPUT_FOLDER = Path(os.getenv("SSA_CKAN_INPUT", r"D:\data\RS_LST\ML_merged_1216"))
-OUTPUT_DIR = Path(os.getenv("SSA_CKAN_OUTPUT", r"D:\data\test\TEST12.22_KAN_SSA_PhysV2_2_Merged"))
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-SAVE_MODELS = True
-TARGET_COL = ""
-FEATURE_COLS: List[str] = []
-MONO_POSITIVE_VARS: List[str] = []
-MONO_NEGATIVE_VARS: List[str] = []
-DEFAULT_PARAMS: Dict[str, Any] = {}
-SSA_EPOCH = 0
-SSA_POP_SIZE = 0
-KAN_BATCH_SIZE = 0
-KAN_MAX_EPOCHS = 0
-KAN_PATIENCE = 0
-FINAL_MAX_EPOCHS = 0
-FINAL_PATIENCE = 0
-FINAL_GRID_N = 0
-FINAL_BG_MAX = 0
-PHYS_GRID_N = 0
-PHYS_BG_MAX = 0
-QUICK_CHECK_GRID_N = 0
-QUICK_CHECK_BG_MAX = 0
-PHYS_MONO_THR = 0.0
-USE_BASELINE_THRESH = False
-BASELINE_OSC_MULT = 0.0
-PHYS_OSC_THR_FIXED = 0.0
-OSC_THR_MIN = 0.0
-OSC_THR_MAX = 0.0
-HARD_REJECT_FITNESS = 0.0
-SOFT_PENALTY_MARGIN = 0.0
-SOFT_PENALTY_SCALE = 0.0
-PENALTY_H2_GT_H1 = 0.0
-LB: List[float] = []
-UB: List[float] = []
-RANDOM_SEED = 42
-USE_SSA_OPT = False
-
-
-def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
-    cfg_path = Path(config_path) if config_path else Path(__file__).with_name("config_physaware_ssa.yaml")
-    with cfg_path.open("r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
+# ---------------------------
+# Config utilities
+# ---------------------------
+def load_config(cfg_path: Path) -> Dict[str, Any]:
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Config not found: {cfg_path}")
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError("YAML config must be a mapping/dict at top level.")
     return cfg
 
 
+def pick_device(device_str: str) -> torch.device:
+    ds = (device_str or "auto").lower()
+    if ds == "cpu":
+        return torch.device("cpu")
+    if ds == "cuda":
+        if not torch.cuda.is_available():
+            print("⚠️  配置要求使用 cuda，但未检测到 GPU，回退到 CPU。")
+            return torch.device("cpu")
+        return torch.device("cuda")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _get(cfg: Dict[str, Any], path: str, default=None):
+    """Safe nested get: path like 'physics.pdp.grid_n'"""
+    cur = cfg
+    for k in path.split("."):
+        if not isinstance(cur, dict) or k not in cur:
+            return default
+        cur = cur[k]
+    return cur
+
+
+# ---------------------------
+# Metrics / helpers
+# ---------------------------
 def set_global_seed(seed: int = 42) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -99,21 +77,25 @@ def set_global_seed(seed: int = 42) -> None:
     np.random.seed(seed)
 
 
-def _select_device(device_pref: str) -> torch.device:
-    device_pref = (device_pref or "auto").lower()
-    if device_pref == "cpu":
-        return torch.device("cpu")
-    if device_pref == "cuda":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def _pearson_cc(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Pearson correlation coefficient (CC). Robust to constant arrays."""
+    a = np.asarray(y_true).ravel()
+    b = np.asarray(y_pred).ravel()
+    if len(a) < 2:
+        return 0.0
+    if np.std(a) < 1e-12 or np.std(b) < 1e-12:
+        return 0.0
+    r = float(np.corrcoef(a, b)[0, 1])
+    return 0.0 if np.isnan(r) else r
 
 
 def calculate_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
     mse = mean_squared_error(y_true, y_pred)
     rmse = float(np.sqrt(mse))
-    mae = mean_absolute_error(y_true, y_pred)
-    r2 = r2_score(y_true, y_pred)
-    return {"RMSE": rmse, "MAE": float(mae), "R2": float(r2)}
+    mae = float(mean_absolute_error(y_true, y_pred))
+    r2 = float(r2_score(y_true, y_pred))
+    cc = _pearson_cc(y_true, y_pred)
+    return {"RMSE": rmse, "MAE": mae, "R2": r2, "CC": float(cc)}
 
 
 def _safe_spearman(x: np.ndarray, y: np.ndarray) -> float:
@@ -137,16 +119,25 @@ def _oscillation_score(y: np.ndarray) -> float:
     return num / denom
 
 
+def _clip(x: float, lo: float, hi: float) -> float:
+    return float(max(lo, min(hi, x)))
+
+
+# ---------------------------
+# PDP / Physics checks
+# ---------------------------
 def _quick_monotonicity_check(
     model: KANRegressor,
     X_bg_s: np.ndarray,
     feature_cols: List[str],
+    pos_feats: List[str],
+    neg_feats: List[str],
     grid_n: int,
     bg_max: int,
 ) -> bool:
     """
     快速单调性粗筛：仅用少量网格点+小背景样本。
-    用 scaled-space 输出判断方向（只做“明显反号”筛除，避免过严）。
+    只做“明显反号”筛除（端点方向判断），避免过严。
     """
     n = X_bg_s.shape[0]
     if n > bg_max:
@@ -158,6 +149,9 @@ def _quick_monotonicity_check(
     grid_norm = np.linspace(-1, 1, grid_n).astype(np.float32)
 
     for j, feat in enumerate(feature_cols):
+        if (feat not in pos_feats) and (feat not in neg_feats):
+            continue
+
         means = []
         for val in grid_norm:
             X_tmp = X_bg.copy()
@@ -165,11 +159,10 @@ def _quick_monotonicity_check(
             pred = model.predict(X_tmp).ravel()
             means.append(np.mean(pred))
 
-        # 仅做端点方向判断
-        if feat in MONO_POSITIVE_VARS:
+        if feat in pos_feats:
             if means[-1] < means[0]:
                 return False
-        elif feat in MONO_NEGATIVE_VARS:
+        elif feat in neg_feats:
             if means[-1] > means[0]:
                 return False
 
@@ -185,14 +178,7 @@ def _light_pdp_metrics(
     grid_n: int,
     bg_max: int,
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
-    """
-    [合并关键] 采用 1.py 的按特征向量化 PDP：
-      - 对每个特征 j，构造 X_batch 形状 (grid_n * n_bg, n_feat)，一次 predict
-      - 反归一化后 reshape 为 (grid_n, n_bg) 求均值得到 PDP 曲线
-    优点：
-      - 比逐网格循环快很多
-      - 比“全特征全网格一次堆叠”峰值内存更可控
-    """
+    """向量化 PDP：每特征一次大 batch 预测。"""
     n_samples, n_features = X_bg_s.shape
 
     if n_samples > bg_max:
@@ -204,7 +190,6 @@ def _light_pdp_metrics(
     spearman_map: Dict[str, float] = {}
     osc_map: Dict[str, float] = {}
 
-    # 基础板：将背景数据复制 grid_n 次
     X_batch_base = np.tile(X_bg_s, (grid_n, 1))  # (grid_n*n_samples, n_features)
 
     for j, feat in enumerate(feature_cols):
@@ -226,6 +211,59 @@ def _light_pdp_metrics(
     return spearman_map, osc_map
 
 
+def verify_physical_consistency(
+    model: KANRegressor,
+    X_bg_s: np.ndarray,
+    x_scaler: MinMaxScaler,
+    y_scaler: MinMaxScaler,
+    feature_cols: List[str],
+    pos_feats: List[str],
+    neg_feats: List[str],
+    mono_thr: float,
+    osc_thr: float,
+    grid_n: int,
+    bg_max: int,
+) -> Dict[str, Any]:
+    """最终模型物理一致性复核（更细网格+更大背景）。"""
+    spearman_map, osc_map = _light_pdp_metrics(
+        model=model,
+        X_bg_s=X_bg_s,
+        x_scaler=x_scaler,
+        y_scaler=y_scaler,
+        feature_cols=feature_cols,
+        grid_n=grid_n,
+        bg_max=min(bg_max, X_bg_s.shape[0]),
+    )
+
+    violations: List[str] = []
+
+    for f in pos_feats:
+        if f in spearman_map and spearman_map[f] < mono_thr:
+            violations.append(f"{f}: Spearman={spearman_map[f]:.3f} < +{mono_thr:.2f}")
+
+    for f in neg_feats:
+        if f in spearman_map and spearman_map[f] > -mono_thr:
+            violations.append(f"{f}: Spearman={spearman_map[f]:.3f} > -{mono_thr:.2f}")
+
+    for f, osc in osc_map.items():
+        if osc > osc_thr:
+            violations.append(f"{f}: Osc={osc:.4f} > thr={osc_thr:.4f}")
+
+    return {
+        "spearman": spearman_map,
+        "oscillation": osc_map,
+        "osc_thr": float(osc_thr),
+        "mono_thr": float(mono_thr),
+        "grid_n": int(grid_n),
+        "bg_max": int(min(bg_max, X_bg_s.shape[0])),
+        "violations": violations,
+        "passed": (len(violations) == 0),
+    }
+
+
+# ---------------------------
+# SSA decoding
+# ---------------------------
 def _decode_solution(sol: np.ndarray) -> Tuple[float, int, int, int, float, float]:
     """解码 SSA 向量 -> 超参数（含 h2<=h1 约束）"""
     log_lr, degree_f, h1_f, h2_f, log_wd, log_l1 = sol
@@ -247,91 +285,172 @@ def _decode_solution(sol: np.ndarray) -> Tuple[float, int, int, int, float, floa
     return lr, degree, h1, h2, wd, l1
 
 
-def _clip(x: float, lo: float, hi: float) -> float:
-    return float(max(lo, min(hi, x)))
-
-
-def verify_physical_consistency(
+# ---------------------------
+# Predictions saving
+# ---------------------------
+def _save_predictions_csv(
+    station_name: str,
+    out_dir: Path,
+    splits_to_save: List[str],
+    has_date: bool,
+    d_train: Optional[np.ndarray],
+    d_val: Optional[np.ndarray],
+    d_test: Optional[np.ndarray],
+    y_train: np.ndarray,
+    y_val: np.ndarray,
+    y_test: np.ndarray,
+    X_train_s: np.ndarray,
+    X_val_s: np.ndarray,
+    X_test_s: np.ndarray,
     model: KANRegressor,
-    X_bg_s: np.ndarray,
-    x_scaler: MinMaxScaler,
     y_scaler: MinMaxScaler,
-    feature_cols: List[str],
-    osc_thr: float,
-    mono_thr: float,
-    grid_n: int = 50,
-    bg_max: int = 1000,
-) -> Dict[str, Any]:
-    """最终模型物理一致性复核（更细网格+更大背景），同样使用向量化 PDP。"""
-    spearman_map, osc_map = _light_pdp_metrics(
-        model=model,
-        X_bg_s=X_bg_s,
-        x_scaler=x_scaler,
-        y_scaler=y_scaler,
-        feature_cols=feature_cols,
-        grid_n=grid_n,
-        bg_max=min(bg_max, X_bg_s.shape[0]),
-    )
+) -> None:
+    pred_dir = out_dir / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
 
-    violations: List[str] = []
+    def _predict_and_pack(split_name: str, X_s: np.ndarray, y_true: np.ndarray, dates: Optional[np.ndarray]):
+        y_pred_s = model.predict(X_s).reshape(-1, 1)
+        y_pred = y_scaler.inverse_transform(y_pred_s).ravel()
 
-    for f in MONO_POSITIVE_VARS:
-        if f in spearman_map and spearman_map[f] < mono_thr:
-            violations.append(f"{f}: Spearman={spearman_map[f]:.3f} < +{mono_thr:.2f}")
+        dfp = pd.DataFrame({
+            "split": split_name,
+            "y_true": y_true.astype(float),
+            "y_pred": y_pred.astype(float),
+        })
+        if has_date and dates is not None:
+            dfp.insert(0, "date", pd.to_datetime(dates))
+        dfp["err"] = dfp["y_pred"] - dfp["y_true"]
+        dfp["abs_err"] = np.abs(dfp["err"])
+        return dfp
 
-    for f in MONO_NEGATIVE_VARS:
-        if f in spearman_map and spearman_map[f] > -mono_thr:
-            violations.append(f"{f}: Spearman={spearman_map[f]:.3f} > -{mono_thr:.2f}")
+    frames = []
+    st = set([s.lower() for s in splits_to_save])
 
-    for f, osc in osc_map.items():
-        if osc > osc_thr:
-            violations.append(f"{f}: Osc={osc:.4f} > thr={osc_thr:.4f}")
+    if "train" in st:
+        frames.append(_predict_and_pack("train", X_train_s, y_train, d_train))
+    if "val" in st:
+        frames.append(_predict_and_pack("val", X_val_s, y_val, d_val))
+    if "test" in st:
+        frames.append(_predict_and_pack("test", X_test_s, y_test, d_test))
 
-    return {
-        "spearman": spearman_map,
-        "oscillation": osc_map,
-        "osc_thr": float(osc_thr),
-        "mono_thr": float(mono_thr),
-        "grid_n": int(grid_n),
-        "bg_max": int(min(bg_max, X_bg_s.shape[0])),
-        "violations": violations,
-        "passed": (len(violations) == 0),
-    }
+    if not frames:
+        return
+
+    df_pred = pd.concat(frames, axis=0, ignore_index=True)
+    save_path = pred_dir / f"{station_name}_predictions.csv"
+    df_pred.to_csv(save_path, index=False, encoding="utf-8-sig")
+    print(f"✅ 已保存预测序列: {save_path}")
 
 
-def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
+# ---------------------------
+# Station processing
+# ---------------------------
+def process_one_station(file_path: Path, cfg: Dict[str, Any], device: torch.device) -> Optional[Dict[str, object]]:
+    feature_cols: List[str] = _get(cfg, "features.feature_cols", [])
+    target_col: str = _get(cfg, "features.target_col", "ET")
+
+    pos_feats: List[str] = _get(cfg, "features.monotonic.positive", []) or []
+    neg_feats: List[str] = _get(cfg, "features.monotonic.negative", []) or []
+
+    save_models: bool = bool(_get(cfg, "data.save_models", True))
+    out_dir = Path(_get(cfg, "data.output_dir", "./outputs"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # New: save predictions switches (optional)
+    save_predictions: bool = bool(_get(cfg, "data.save_predictions", False))
+    save_pred_splits: List[str] = _get(cfg, "data.save_predictions_splits", ["test"]) or ["test"]
+
+    seed = int(_get(cfg, "data.random_seed", 42))
+    min_samples = int(_get(cfg, "data.min_samples", 100))
+
+    split_train = float(_get(cfg, "data.split.train", 0.70))
+    split_val = float(_get(cfg, "data.split.val", 0.15))
+    split_test = float(_get(cfg, "data.split.test", 0.15))
+    if abs((split_train + split_val + split_test) - 1.0) > 1e-6:
+        raise ValueError("data.split.train+val+test must sum to 1.0")
+
+    # Model defaults
+    default_params = _get(cfg, "model.default_params", {}) or {}
+    default_lr = float(default_params.get("lr", 5e-4))
+    default_degree = int(default_params.get("degree", 2))
+    default_h1 = int(default_params.get("h1", 32))
+    default_h2 = int(default_params.get("h2", 16))
+    default_wd = float(default_params.get("weight_decay", 1e-4))
+    default_l1 = float(default_params.get("lamb_l1", 1e-3))
+
+    # Training
+    batch_size = int(_get(cfg, "model.training.batch_size", 128))
+    max_epochs = int(_get(cfg, "model.training.max_epochs", 60))
+    patience = int(_get(cfg, "model.training.patience", 12))
+    final_max_epochs = int(_get(cfg, "model.training.final_max_epochs", 120))
+    final_patience = int(_get(cfg, "model.training.final_patience", 18))
+    scheduler_patience = int(_get(cfg, "model.training.scheduler_patience", 10))
+
+    # SSA
+    ssa_enabled = bool(_get(cfg, "ssa.enabled", True))
+    ssa_epoch = int(_get(cfg, "ssa.epoch", 15))
+    ssa_pop = int(_get(cfg, "ssa.pop_size", 20))
+    lb = _get(cfg, "ssa.bounds.lb", [-4.3, 2.0, 16.0, 8.0, -6.0, -5.0])
+    ub = _get(cfg, "ssa.bounds.ub", [-2.6, 4.0, 96.0, 48.0, -3.0, -1.7])
+    penalty_h2_gt_h1 = float(_get(cfg, "ssa.penalty_h2_gt_h1", 100.0))
+
+    # Physics
+    mono_thr = float(_get(cfg, "physics.mono_thr", 0.60))
+    hard_reject = float(_get(cfg, "physics.hard_reject_fitness", 1e9))
+    soft_margin = float(_get(cfg, "physics.soft_penalty.margin", 0.05))
+    soft_scale = float(_get(cfg, "physics.soft_penalty.scale", 1e-3))
+
+    pdp_grid_n = int(_get(cfg, "physics.pdp.grid_n", 30))
+    pdp_bg_max = int(_get(cfg, "physics.pdp.bg_max", 512))
+    use_quick_check = bool(_get(cfg, "physics.pdp.use_quick_check", True))
+    quick_grid_n = int(_get(cfg, "physics.pdp.quick_check_grid_n", 5))
+    quick_bg_max = int(_get(cfg, "physics.pdp.quick_check_bg_max", 256))
+    final_grid_n = int(_get(cfg, "physics.pdp.final_grid_n", 50))
+    final_bg_max = int(_get(cfg, "physics.pdp.final_bg_max", 1000))
+
+    use_baseline_thresh = bool(_get(cfg, "physics.oscillation.use_baseline_thresh", True))
+    baseline_mult = float(_get(cfg, "physics.oscillation.baseline_osc_mult", 1.50))
+    fixed_osc_thr = float(_get(cfg, "physics.oscillation.fixed_osc_thr", 0.02))
+    osc_thr_min = float(_get(cfg, "physics.oscillation.osc_thr_min", 0.015))
+    osc_thr_max = float(_get(cfg, "physics.oscillation.osc_thr_max", 0.050))
+
     print(f"\n{'=' * 80}\n开始处理站点: {file_path.stem}\n{'=' * 80}")
 
     final_model = None
 
     try:
-        # ===== 读数据 =====
+        # ---- load CSV ----
         try:
             df = pd.read_csv(file_path, encoding="utf-8-sig")
         except Exception:
             df = pd.read_csv(file_path, encoding="gbk")
 
-        if "date" in df.columns:
+        has_date = "date" in df.columns
+        if has_date:
             df["date"] = pd.to_datetime(df["date"])
             df = df.sort_values("date").reset_index(drop=True)
 
-        missing = [c for c in FEATURE_COLS + [TARGET_COL] if c not in df.columns]
+        missing = [c for c in feature_cols + [target_col] if c not in df.columns]
         if missing:
             print(f"站点 {file_path.stem} 缺少列: {missing}")
             return None
 
-        df_clean = df[FEATURE_COLS + [TARGET_COL]].dropna().reset_index(drop=True)
-        if len(df_clean) < 100:
-            print(f"站点 {file_path.stem} 样本不足（{len(df_clean)}），跳过")
+        # Keep date alongside clean rows if exists
+        cols_keep = (["date"] if has_date else []) + feature_cols + [target_col]
+        df_clean = df[cols_keep].dropna().reset_index(drop=True)
+
+        if len(df_clean) < min_samples:
+            print(f"站点 {file_path.stem} 样本不足（{len(df_clean)} < {min_samples}），跳过")
             return None
 
-        X_full = df_clean[FEATURE_COLS].values.astype(np.float32)
-        y_full = df_clean[TARGET_COL].values.astype(np.float32)
+        X_full = df_clean[feature_cols].values.astype(np.float32)
+        y_full = df_clean[target_col].values.astype(np.float32)
+        d_full = df_clean["date"].values if has_date else None
 
-        # 时间序列切分 70/15/15
+        # ---- split by time order ----
         n = len(df_clean)
-        train_end = int(n * 0.70)
-        val_end = int(n * 0.85)
+        train_end = int(n * split_train)
+        val_end = int(n * (split_train + split_val))
 
         X_train = X_full[:train_end]
         y_train = y_full[:train_end]
@@ -340,9 +459,13 @@ def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
         X_test = X_full[val_end:]
         y_test = y_full[val_end:]
 
+        d_train = d_full[:train_end] if has_date else None
+        d_val = d_full[train_end:val_end] if has_date else None
+        d_test = d_full[val_end:] if has_date else None
+
         print(f"站点 {file_path.stem}: Train={len(X_train)}, Val={len(X_val)}, Test={len(X_test)}")
 
-        # ===== 归一化：X->[-1,1], y->[0,1] =====
+        # ---- scale ----
         x_scaler = MinMaxScaler(feature_range=(-1, 1))
         X_train_s = x_scaler.fit_transform(X_train)
         X_val_s = x_scaler.transform(X_val)
@@ -352,9 +475,9 @@ def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
         y_train_s = y_scaler.fit_transform(y_train.reshape(-1, 1)).ravel()
         y_val_s = y_scaler.transform(y_val.reshape(-1, 1)).ravel()
 
-        # ===== 轻量 baseline 阈值估计（2.py 主干策略）=====
-        osc_thr = PHYS_OSC_THR_FIXED
-        if USE_BASELINE_THRESH:
+        # ---- baseline oscillation threshold ----
+        osc_thr = fixed_osc_thr
+        if use_baseline_thresh:
             try:
                 print("Baseline阈值估计（轻量网络+早停）...")
                 base = KANRegressor(
@@ -363,155 +486,158 @@ def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
                     learning_rate=1e-3,
                     weight_decay=1e-4,
                     lamb_l1=1e-3,
-                    batch_size=KAN_BATCH_SIZE,
+                    batch_size=batch_size,
                     max_epochs=30,
                     patience=8,
                     scheduler_patience=6,
-                    device=DEVICE,
-                    random_state=RANDOM_SEED,
+                    device=device,
+                    random_state=seed,
                 )
                 base.fit(X_train_s, y_train_s, X_val=X_val_s, y_val=y_val_s)
 
                 _, osc0 = _light_pdp_metrics(
-                    base, X_val_s, x_scaler, y_scaler, FEATURE_COLS,
-                    grid_n=PHYS_GRID_N, bg_max=PHYS_BG_MAX
+                    base, X_val_s, x_scaler, y_scaler, feature_cols,
+                    grid_n=pdp_grid_n, bg_max=pdp_bg_max
                 )
                 osc_vals = np.array(list(osc0.values()), dtype=float)
-                est = float(np.nanquantile(osc_vals, 0.75) * BASELINE_OSC_MULT)
-                est = max(est, PHYS_OSC_THR_FIXED)
-                osc_thr = _clip(est, OSC_THR_MIN, OSC_THR_MAX)
+                est = float(np.nanquantile(osc_vals, 0.75) * baseline_mult)
+                est = max(est, fixed_osc_thr)
+                osc_thr = _clip(est, osc_thr_min, osc_thr_max)
 
                 del base
-                if DEVICE.type == "cuda":
+                if device.type == "cuda":
                     torch.cuda.empty_cache()
                     torch.cuda.synchronize()
             except Exception as e:
                 print(f"Baseline估计失败: {e}")
-                osc_thr = _clip(PHYS_OSC_THR_FIXED, OSC_THR_MIN, OSC_THR_MAX)
+                osc_thr = _clip(fixed_osc_thr, osc_thr_min, osc_thr_max)
         else:
-            osc_thr = _clip(PHYS_OSC_THR_FIXED, OSC_THR_MIN, OSC_THR_MAX)
+            osc_thr = _clip(fixed_osc_thr, osc_thr_min, osc_thr_max)
 
         print(f"物理振荡阈值 osc_thr={osc_thr:.5f}")
 
-        # ===== 缓存背景样本（2.py 策略）=====
+        # ---- cache background samples (from val) ----
         n_val = X_val_s.shape[0]
-        if n_val > PHYS_BG_MAX:
-            bg_idx_cached = np.random.choice(n_val, PHYS_BG_MAX, replace=False)
+        if n_val > pdp_bg_max:
+            bg_idx_cached = np.random.choice(n_val, pdp_bg_max, replace=False)
         else:
             bg_idx_cached = np.arange(n_val)
         X_bg_cached = X_val_s[bg_idx_cached]
 
-        # ===== SSA 寻优 =====
-        best_lr = DEFAULT_PARAMS["lr"]
-        best_degree = DEFAULT_PARAMS["degree"]
-        best_h1 = DEFAULT_PARAMS["h1"]
-        best_h2 = DEFAULT_PARAMS["h2"]
-        best_wd = DEFAULT_PARAMS["weight_decay"]
-        best_l1 = DEFAULT_PARAMS["lamb_l1"]
+        # ---- SSA optimization ----
+        best_lr = default_lr
+        best_degree = default_degree
+        best_h1 = default_h1
+        best_h2 = default_h2
+        best_wd = default_wd
+        best_l1 = default_l1
         best_fitness = float("inf")
 
-        if USE_SSA_OPT:
-            print(f"开始 SSA 优化 (Epoch={SSA_EPOCH}, Pop={SSA_POP_SIZE})...")
+        def fitness_function(solution):
+            model = None
+            try:
+                sol = np.asarray(solution, dtype=float)
+                lr, degree, h1, h2, wd, l1 = _decode_solution(sol)
 
-            def fitness_function(solution):
-                model = None
-                try:
-                    sol = np.asarray(solution, dtype=float)
-                    lr, degree, h1, h2, wd, l1 = _decode_solution(sol)
+                penalty_struct = 0.0
+                if int(round(sol[3])) > int(round(sol[2])):  # 原始粒子违反 h2<=h1
+                    penalty_struct += penalty_h2_gt_h1
 
-                    penalty_struct = 0.0
-                    if int(round(sol[3])) > int(round(sol[2])):  # 原始粒子违反 h2<=h1
-                        penalty_struct += PENALTY_H2_GT_H1
+                model = KANRegressor(
+                    hidden_layer_sizes=(h1, h2),
+                    degree=degree,
+                    learning_rate=lr,
+                    weight_decay=wd,
+                    lamb_l1=l1,
+                    batch_size=batch_size,
+                    max_epochs=max_epochs,
+                    patience=patience,
+                    scheduler_patience=scheduler_patience,
+                    device=device,
+                    random_state=seed,
+                )
+                model.fit(X_train_s, y_train_s, X_val=X_val_s, y_val=y_val_s)
+                val_loss = float(model.best_val_loss_)  # scaled-space
 
-                    model = KANRegressor(
-                        hidden_layer_sizes=(h1, h2),
-                        degree=degree,
-                        learning_rate=lr,
-                        weight_decay=wd,
-                        lamb_l1=l1,
-                        batch_size=KAN_BATCH_SIZE,
-                        max_epochs=KAN_MAX_EPOCHS,
-                        patience=KAN_PATIENCE,
-                        scheduler_patience=10,
-                        device=DEVICE,
-                        random_state=RANDOM_SEED,
-                    )
-
-                    model.fit(X_train_s, y_train_s, X_val=X_val_s, y_val=y_val_s)
-                    val_loss = float(model.best_val_loss_)  # scaled-space
-
-                    # 快速单调性粗筛
-                    if not _quick_monotonicity_check(
-                        model, X_bg_cached, FEATURE_COLS,
-                        grid_n=QUICK_CHECK_GRID_N,
-                        bg_max=QUICK_CHECK_BG_MAX,
-                    ):
-                        return HARD_REJECT_FITNESS + penalty_struct
-
-                    # 向量化 PDP（按特征一次预测）
-                    spearman_map, osc_map = _light_pdp_metrics(
+                # quick check
+                if use_quick_check:
+                    ok = _quick_monotonicity_check(
                         model=model,
                         X_bg_s=X_bg_cached,
-                        x_scaler=x_scaler,
-                        y_scaler=y_scaler,
-                        feature_cols=FEATURE_COLS,
-                        grid_n=PHYS_GRID_N,
-                        bg_max=PHYS_BG_MAX,
+                        feature_cols=feature_cols,
+                        pos_feats=pos_feats,
+                        neg_feats=neg_feats,
+                        grid_n=quick_grid_n,
+                        bg_max=quick_bg_max,
                     )
+                    if not ok:
+                        return hard_reject + penalty_struct
 
-                    # 硬门槛
-                    for f in MONO_POSITIVE_VARS:
-                        if f in spearman_map and spearman_map[f] < PHYS_MONO_THR:
-                            return HARD_REJECT_FITNESS + penalty_struct
+                # full PDP metrics
+                spearman_map, osc_map = _light_pdp_metrics(
+                    model=model,
+                    X_bg_s=X_bg_cached,
+                    x_scaler=x_scaler,
+                    y_scaler=y_scaler,
+                    feature_cols=feature_cols,
+                    grid_n=pdp_grid_n,
+                    bg_max=pdp_bg_max,
+                )
 
-                    for f in MONO_NEGATIVE_VARS:
-                        if f in spearman_map and spearman_map[f] > -PHYS_MONO_THR:
-                            return HARD_REJECT_FITNESS + penalty_struct
+                # hard constraints: monotonicity for pos/neg only
+                for f in pos_feats:
+                    if f in spearman_map and spearman_map[f] < mono_thr:
+                        return hard_reject + penalty_struct
+                for f in neg_feats:
+                    if f in spearman_map and spearman_map[f] > -mono_thr:
+                        return hard_reject + penalty_struct
 
-                    for osc in osc_map.values():
-                        if osc > osc_thr:
-                            return HARD_REJECT_FITNESS + penalty_struct
+                # hard constraints: oscillation for all features
+                for osc in osc_map.values():
+                    if osc > osc_thr:
+                        return hard_reject + penalty_struct
 
-                    # 软惩罚（可行域内排序）
-                    soft_penalty = 0.0
-                    mono_margin = PHYS_MONO_THR * SOFT_PENALTY_MARGIN
-                    osc_margin = osc_thr * SOFT_PENALTY_MARGIN
+                # soft penalty inside feasible set (ranking)
+                soft_penalty = 0.0
+                mono_margin = mono_thr * soft_margin
+                osc_margin = osc_thr * soft_margin
 
-                    for f in MONO_POSITIVE_VARS:
-                        s = spearman_map.get(f, 1.0)
-                        if s < PHYS_MONO_THR + mono_margin:
-                            soft_penalty += (PHYS_MONO_THR + mono_margin - s)
+                for f in pos_feats:
+                    s = spearman_map.get(f, 1.0)
+                    if s < mono_thr + mono_margin:
+                        soft_penalty += (mono_thr + mono_margin - s)
 
-                    for f in MONO_NEGATIVE_VARS:
-                        sneg = spearman_map.get(f, -1.0)
-                        if sneg > -PHYS_MONO_THR - mono_margin:
-                            soft_penalty += (sneg - (-PHYS_MONO_THR - mono_margin))
+                for f in neg_feats:
+                    s = spearman_map.get(f, -1.0)
+                    if s > -mono_thr - mono_margin:
+                        soft_penalty += (s - (-mono_thr - mono_margin))
 
-                    for osc in osc_map.values():
-                        if osc > (osc_thr - osc_margin):
-                            soft_penalty += (osc - (osc_thr - osc_margin)) / max(osc_thr, 1e-9)
+                for osc in osc_map.values():
+                    if osc > (osc_thr - osc_margin):
+                        soft_penalty += (osc - (osc_thr - osc_margin)) / max(osc_thr, 1e-9)
 
-                    fitness = val_loss + penalty_struct + SOFT_PENALTY_SCALE * soft_penalty
-                    return fitness
+                fitness = val_loss + penalty_struct + soft_scale * soft_penalty
+                return float(fitness)
 
-                except Exception as e:
-                    print(f"  [Fitness Error] {str(e)}")
-                    return float("inf")
+            except Exception as e:
+                print(f"  [Fitness Error] {str(e)}")
+                return float("inf")
 
-                finally:
-                    if model is not None:
-                        del model
-                    if DEVICE.type == "cuda":
-                        torch.cuda.empty_cache()
-                        torch.cuda.synchronize()
+            finally:
+                if model is not None:
+                    del model
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                    torch.cuda.synchronize()
 
+        if ssa_enabled:
+            print(f"开始 SSA 优化 (Epoch={ssa_epoch}, Pop={ssa_pop})...")
             problem_dict = {
                 "obj_func": fitness_function,
-                "bounds": FloatVar(lb=LB, ub=UB),
+                "bounds": FloatVar(lb=lb, ub=ub),
                 "minmax": "min",
             }
-
-            optimizer = OriginalSSA(epoch=SSA_EPOCH, pop_size=SSA_POP_SIZE)
+            optimizer = OriginalSSA(epoch=ssa_epoch, pop_size=ssa_pop)
             best_agent = optimizer.solve(problem_dict)
 
             if isinstance(best_agent, (list, tuple)):
@@ -527,46 +653,71 @@ def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
             print(f"SSA 最佳 Fitness: {best_fitness:.6f}")
             print(f"最优参数: LR={best_lr:.2e}, Deg={best_degree}, H={best_h1}/{best_h2}")
             print(f"         WD={best_wd:.2e}, L1={best_l1:.2e}")
-
         else:
             print("SSA 关闭，使用默认参数。")
 
-        # ===== 最终训练 =====
+        # ---- final training ----
         final_model = KANRegressor(
             hidden_layer_sizes=(best_h1, best_h2),
             degree=best_degree,
             learning_rate=best_lr,
             weight_decay=best_wd,
             lamb_l1=best_l1,
-            batch_size=KAN_BATCH_SIZE,
-            max_epochs=FINAL_MAX_EPOCHS,
-            patience=FINAL_PATIENCE,
-            scheduler_patience=10,
-            device=DEVICE,
-            random_state=RANDOM_SEED,
+            batch_size=batch_size,
+            max_epochs=final_max_epochs,
+            patience=final_patience,
+            scheduler_patience=scheduler_patience,
+            device=device,
+            random_state=seed,
         )
-
         final_model.fit(X_train_s, y_train_s, X_val=X_val_s, y_val=y_val_s)
 
-        # 测试集
         pred_test_s = final_model.predict(X_test_s)
         pred_test = y_scaler.inverse_transform(pred_test_s.reshape(-1, 1)).ravel()
+
         test_metrics = calculate_metrics(y_test, pred_test)
 
-        print(f"完成! Test R²={test_metrics['R2']:.4f}, RMSE={test_metrics['RMSE']:.4f}, MAE={test_metrics['MAE']:.4f}")
+        print(
+            f"完成! Test R²={test_metrics['R2']:.4f}, "
+            f"CC={test_metrics['CC']:.4f}, "
+            f"RMSE={test_metrics['RMSE']:.4f}, "
+            f"MAE={test_metrics['MAE']:.4f}"
+        )
 
-        # ===== 最终物理一致性复核 =====
+        # ---- save predictions (optional) ----
+        if save_predictions:
+            _save_predictions_csv(
+                station_name=file_path.stem,
+                out_dir=out_dir,
+                splits_to_save=save_pred_splits,
+                has_date=has_date,
+                d_train=d_train,
+                d_val=d_val,
+                d_test=d_test,
+                y_train=y_train,
+                y_val=y_val,
+                y_test=y_test,
+                X_train_s=X_train_s,
+                X_val_s=X_val_s,
+                X_test_s=X_test_s,
+                model=final_model,
+                y_scaler=y_scaler,
+            )
+
+        # ---- final physical check ----
         X_bg_final = np.vstack([X_train_s, X_val_s]) if (len(X_train_s) + len(X_val_s)) > 0 else X_test_s
         phys_check = verify_physical_consistency(
             model=final_model,
             X_bg_s=X_bg_final,
             x_scaler=x_scaler,
             y_scaler=y_scaler,
-            feature_cols=FEATURE_COLS,
+            feature_cols=feature_cols,
+            pos_feats=pos_feats,
+            neg_feats=neg_feats,
+            mono_thr=mono_thr,
             osc_thr=osc_thr,
-            mono_thr=PHYS_MONO_THR,
-            grid_n=FINAL_GRID_N,
-            bg_max=FINAL_BG_MAX,
+            grid_n=final_grid_n,
+            bg_max=final_bg_max,
         )
 
         if phys_check["passed"]:
@@ -576,10 +727,10 @@ def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
             for v in phys_check["violations"]:
                 print("   -", v)
 
-        # ===== 保存结果 =====
+        # ---- results row ----
         res: Dict[str, object] = {
             "Station": file_path.stem,
-            "Algorithm": "ChebyKAN_SSA_PhysAware_v2.2_Merged",
+            "Algorithm": "ChebyKAN_SSA_PhysAware_ConfigDriven",
             "learning_rate": float(best_lr),
             "degree": int(best_degree),
             "hidden_layers": (int(best_h1), int(best_h2)),
@@ -588,65 +739,43 @@ def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
             "RMSE": float(test_metrics["RMSE"]),
             "MAE": float(test_metrics["MAE"]),
             "R2": float(test_metrics["R2"]),
+            "CC": float(test_metrics["CC"]),
             "phys_passed": bool(phys_check["passed"]),
             "phys_violation_count": int(len(phys_check["violations"])),
+            "phys_osc_thr": float(phys_check["osc_thr"]),
+            "phys_mono_thr": float(phys_check["mono_thr"]),
+            "search_encoding": "[log_lr, degree, h1, h2, log_wd, log_l1]",
+            "search_LB": str(lb),
+            "search_UB": str(ub),
         }
 
-        for f in FEATURE_COLS:
+        for f in feature_cols:
             res[f"phys_spearman__{f}"] = float(phys_check["spearman"].get(f, np.nan))
             res[f"phys_osc__{f}"] = float(phys_check["oscillation"].get(f, np.nan))
-        res["phys_osc_thr"] = float(phys_check["osc_thr"])
-        res["phys_mono_thr"] = float(phys_check["mono_thr"])
 
-        res["search_encoding"] = "[log_lr, degree, h1, h2, log_wd, log_l1]"
-        res["search_LB"] = str(LB)
-        res["search_UB"] = str(UB)
-
-        if SAVE_MODELS:
-            model_dir = OUTPUT_DIR / "models"
+        # ---- save model ----
+        if save_models:
+            model_dir = out_dir / "models"
             model_dir.mkdir(parents=True, exist_ok=True)
-            save_path = model_dir / f"{file_path.stem}_kan_tuned_v2.2_merged.pth"
+            save_path = model_dir / f"{file_path.stem}_kan_tuned_configdriven.pth"
 
             torch.save(
                 {
                     "model_state_dict": final_model.model.state_dict(),
                     "x_scaler": x_scaler,
                     "y_scaler": y_scaler,
-                    "feature_cols": FEATURE_COLS,
-                    "target_col": TARGET_COL,
+                    "feature_cols": feature_cols,
+                    "target_col": target_col,
                     "best_params": {
                         "learning_rate": float(best_lr),
                         "degree": int(best_degree),
                         "hidden_layers": (int(best_h1), int(best_h2)),
                         "weight_decay": float(best_wd),
                         "lamb_l1": float(best_l1),
-                        "search_space": {
-                            "encoding": "[log_lr, degree, h1, h2, log_wd, log_l1]",
-                            "LB": LB,
-                            "UB": UB,
-                        },
-                        "phys_constraints": {
-                            "mono_thr": float(PHYS_MONO_THR),
-                            "osc_thr": float(osc_thr),
-                            "osc_thr_clip": [OSC_THR_MIN, OSC_THR_MAX],
-                            "fitness_grid_n": int(PHYS_GRID_N),
-                            "fitness_bg_max": int(PHYS_BG_MAX),
-                            "quick_check_grid_n": int(QUICK_CHECK_GRID_N),
-                            "quick_check_bg_max": int(QUICK_CHECK_BG_MAX),
-                            "final_check_grid_n": int(FINAL_GRID_N),
-                            "final_check_bg_max": int(FINAL_BG_MAX),
-                        },
                     },
                     "test_metrics": test_metrics,
                     "physical_check": phys_check,
-                    "optimization_version": "v2.2_merged",
-                    "optimization_features": [
-                        "lightweight_baseline",
-                        "quick_monotonicity_check",
-                        "cached_background_samples",
-                        "vectorized_pdp_per_feature",
-                        "memory_optimization_finally_cleanup",
-                    ],
+                    "config_used": cfg,
                 },
                 save_path,
             )
@@ -666,112 +795,53 @@ def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
                 del final_model
         except Exception:
             pass
-        if DEVICE.type == "cuda":
+        if device.type == "cuda":
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
 
 
-def main(config_path: Optional[str] = None):
-    global CONFIG, INPUT_FOLDER, OUTPUT_DIR, SAVE_MODELS, TARGET_COL, FEATURE_COLS
-    global DEFAULT_PARAMS, SSA_EPOCH, SSA_POP_SIZE, KAN_BATCH_SIZE, KAN_MAX_EPOCHS
-    global KAN_PATIENCE, FINAL_MAX_EPOCHS, FINAL_PATIENCE, PHYS_GRID_N, PHYS_BG_MAX
-    global QUICK_CHECK_GRID_N, QUICK_CHECK_BG_MAX, PHYS_MONO_THR, USE_BASELINE_THRESH
-    global BASELINE_OSC_MULT, PHYS_OSC_THR_FIXED, OSC_THR_MIN, OSC_THR_MAX
-    global HARD_REJECT_FITNESS, SOFT_PENALTY_MARGIN, SOFT_PENALTY_SCALE, PENALTY_H2_GT_H1
-    global LB, UB, RANDOM_SEED, USE_SSA_OPT, MONO_POSITIVE_VARS, MONO_NEGATIVE_VARS
-    global DEVICE, FINAL_GRID_N, FINAL_BG_MAX
+# ---------------------------
+# main
+# ---------------------------
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, default="config_physaware_ssa.yaml", help="Path to YAML config")
+    args = parser.parse_args()
 
-    cfg_path = config_path or os.getenv("SSA_CKAN_CONFIG")
-    CONFIG = load_config(cfg_path)
+    cfg = load_config(Path(args.config))
 
-    data_cfg = CONFIG.get("data", {})
-    INPUT_FOLDER = Path(data_cfg.get("input_folder", "."))
-    OUTPUT_DIR = Path(data_cfg.get("output_dir", "./output"))
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    SAVE_MODELS = bool(data_cfg.get("save_models", True))
-    RANDOM_SEED = int(data_cfg.get("random_seed", 42))
-    DEVICE = _select_device(data_cfg.get("device", "auto"))
+    seed = int(_get(cfg, "data.random_seed", 42))
+    set_global_seed(seed)
 
-    features_cfg = CONFIG.get("features", {})
-    TARGET_COL = features_cfg.get("target_col", "")
-    FEATURE_COLS = features_cfg.get("feature_cols", [])
-    monotonic_cfg = features_cfg.get("monotonic", {})
-    MONO_POSITIVE_VARS = monotonic_cfg.get("positive", []) or []
-    MONO_NEGATIVE_VARS = monotonic_cfg.get("negative", []) or []
-
-    model_cfg = CONFIG.get("model", {})
-    DEFAULT_PARAMS = model_cfg.get("default_params", {})
-    training_cfg = model_cfg.get("training", {})
-    KAN_BATCH_SIZE = int(training_cfg.get("batch_size", 128))
-    KAN_MAX_EPOCHS = int(training_cfg.get("max_epochs", 60))
-    KAN_PATIENCE = int(training_cfg.get("patience", 12))
-    FINAL_MAX_EPOCHS = int(training_cfg.get("final_max_epochs", KAN_MAX_EPOCHS))
-    FINAL_PATIENCE = int(training_cfg.get("final_patience", KAN_PATIENCE))
-
-    ssa_cfg = CONFIG.get("ssa", {})
-    USE_SSA_OPT = bool(ssa_cfg.get("enabled", True))
-    SSA_EPOCH = int(ssa_cfg.get("epoch", 0))
-    SSA_POP_SIZE = int(ssa_cfg.get("pop_size", 0))
-    bounds_cfg = ssa_cfg.get("bounds", {})
-    LB = bounds_cfg.get("lb", [])
-    UB = bounds_cfg.get("ub", [])
-    PENALTY_H2_GT_H1 = float(ssa_cfg.get("penalty_h2_gt_h1", 0.0))
-
-    physics_cfg = CONFIG.get("physics", {})
-    PHYS_MONO_THR = float(physics_cfg.get("mono_thr", 0.0))
-    pdp_cfg = physics_cfg.get("pdp", {})
-    PHYS_GRID_N = int(pdp_cfg.get("grid_n", 30))
-    PHYS_BG_MAX = int(pdp_cfg.get("bg_max", 512))
-    QUICK_CHECK_GRID_N = int(pdp_cfg.get("quick_check_grid_n", 5))
-    QUICK_CHECK_BG_MAX = int(pdp_cfg.get("quick_check_bg_max", 256))
-    FINAL_GRID_N = int(pdp_cfg.get("final_grid_n", 50))
-    FINAL_BG_MAX = int(pdp_cfg.get("final_bg_max", 1000))
-
-    osc_cfg = physics_cfg.get("oscillation", {})
-    USE_BASELINE_THRESH = bool(osc_cfg.get("use_baseline_thresh", True))
-    BASELINE_OSC_MULT = float(osc_cfg.get("baseline_osc_mult", 1.50))
-    PHYS_OSC_THR_FIXED = float(osc_cfg.get("fixed_osc_thr", 0.02))
-    OSC_THR_MIN = float(osc_cfg.get("osc_thr_min", 0.015))
-    OSC_THR_MAX = float(osc_cfg.get("osc_thr_max", 0.050))
-
-    soft_penalty_cfg = physics_cfg.get("soft_penalty", {})
-    SOFT_PENALTY_MARGIN = float(soft_penalty_cfg.get("margin", 0.05))
-    SOFT_PENALTY_SCALE = float(soft_penalty_cfg.get("scale", 1e-3))
-
-    HARD_REJECT_FITNESS = float(physics_cfg.get("hard_reject_fitness", 1e9))
+    device = pick_device(str(_get(cfg, "data.device", "auto")))
+    input_folder = Path(_get(cfg, "data.input_folder", "./data"))
+    output_dir = Path(_get(cfg, "data.output_dir", "./outputs"))
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     print("\n" + "=" * 60)
-    print("=== 环境检测 (Phys-Aware SSA v2.2 MERGED) ===")
+    print("=== 环境检测 (Config-driven) ===")
     print(f"PyTorch Version: {torch.__version__}")
-    if DEVICE.type == "cuda":
-        print(f"✅ GPU 检测成功: {torch.cuda.get_device_name(0)}")
+    print(f"Device: {device}")
+    if device.type == "cuda":
+        print(f"✅ GPU: {torch.cuda.get_device_name(0)}")
     else:
-        print("⚠️  警告: 未检测到 GPU，将使用 CPU 运行！")
+        print("⚠️  使用 CPU")
     print("=" * 60 + "\n")
 
-    set_global_seed(RANDOM_SEED)
-
-    out_csv = OUTPUT_DIR / "results_ssa_physaware_v2.2_merged.csv"
+    out_csv = output_dir / "results_ssa_physaware_configdriven.csv"
     all_results: List[Dict[str, object]] = []
 
-    files = sorted(INPUT_FOLDER.glob("*.csv"))
+    files = sorted(input_folder.glob("*.csv"))
     if not files:
-        raise FileNotFoundError(f"未在 {INPUT_FOLDER} 找到 CSV 文件")
+        raise FileNotFoundError(f"未在 {input_folder} 找到 CSV 文件")
 
     print("\n" + "=" * 80)
     print(f"共检测到 {len(files)} 个站点文件")
     print("=" * 80)
-    print("\n【性能优化特性 v2.2 MERGED】")
-    print("  ✅ 轻量baseline估计（小网络+早停）")
-    print("  ✅ 提前淘汰（quick monotonicity check）")
-    print("  ✅ 背景样本缓存（避免重复采样）")
-    print("  ✅ PDP向量化（按特征一次大batch预测）")
-    print("  ✅ finally清理 + CUDA同步")
-    print("=" * 80 + "\n")
 
     for idx, fp in enumerate(files, 1):
         print(f"\n[{idx}/{len(files)}] 处理中...")
-        res = process_one_station(fp)
+        res = process_one_station(fp, cfg=cfg, device=device)
         if res is not None:
             all_results.append(res)
 
@@ -787,8 +857,9 @@ def main(config_path: Optional[str] = None):
 
     if all_results:
         df_summary = pd.DataFrame(all_results)
-        print("\n  📈 性能统计:")
+        print(f"\n  📈 性能统计:")
         print(f"     平均 R²  : {df_summary['R2'].mean():.4f}")
+        print(f"     平均 CC  : {df_summary['CC'].mean():.4f}")
         print(f"     平均 RMSE: {df_summary['RMSE'].mean():.4f}")
         print(f"     平均 MAE : {df_summary['MAE'].mean():.4f}")
 
