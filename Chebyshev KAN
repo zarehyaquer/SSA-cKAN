@@ -21,6 +21,7 @@ ET0 建模专用 - Chebyshev KAN (SSA 优化版 - 物理一致性约束 | Phys-A
 - fitness：quick check -> full PDP -> 物理硬门槛 + 软惩罚。
 """
 
+import os
 import warnings
 from pathlib import Path
 from typing import Dict, Tuple, List, Optional, Any
@@ -40,8 +41,8 @@ warnings.filterwarnings("ignore")
 
 
 # ======================  用户配置区域  ======================
-INPUT_FOLDER = Path(r"D:\data\RS_LST\ML_merged_1216")
-OUTPUT_DIR = Path(r"D:\data\test\TEST12.22_KAN_SSA_PhysV2_2_Merged")
+INPUT_FOLDER = Path(os.getenv("SSA_CKAN_INPUT", r"D:\data\RS_LST\ML_merged_1216"))
+OUTPUT_DIR = Path(os.getenv("SSA_CKAN_OUTPUT", r"D:\data\test\TEST12.22_KAN_SSA_PhysV2_2_Merged"))
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 SAVE_MODELS = True
@@ -634,7 +635,7 @@ def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
 
             torch.save(
                 {
-                    "model_state_dict": final_model.model_.state_dict(),
+                    "model_state_dict": final_model.model.state_dict(),
                     "x_scaler": x_scaler,
                     "y_scaler": y_scaler,
                     "feature_cols": FEATURE_COLS,
