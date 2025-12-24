@@ -1,0 +1,751 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+ET0 建模专用 - Chebyshev KAN (SSA 优化版 - 物理一致性约束 | Phys-Aware SSA v2.2 - MERGED)
+---------------------------------------------------------------------------------------------
+合并策略：以 2.py 为主干 + 使用 1.py 的 PDP 向量化（按特征大 batch 一次预测）
+
+保留（来自 2.py）:
+1) 轻量 baseline 阈值估计（小网络+早停）
+2) 快速单调性检查（QUICK_CHECK）
+3) 背景样本缓存（避免重复采样）
+4) 内存管理优化（finally 清理 + CUDA synchronize）
+5) 最终物理一致性复核 + checkpoint/CSV 输出
+
+替换/增强（来自 1.py）:
+- PDP 计算改为按特征向量化：每个特征一次构造 (grid_n * bg_max) 输入，predict 一次，显著提速且峰值内存更可控
+
+说明：
+- 本脚本仍然使用 log10 搜索 lr/wd/l1；
+- 仍然强制 h2 <= h1；
+- fitness：quick check -> full PDP -> 物理硬门槛 + 软惩罚。
+"""
+
+import warnings
+from pathlib import Path
+from typing import Dict, Tuple, List, Optional, Any
+
+import numpy as np
+import pandas as pd
+import torch
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+
+from mealpy import FloatVar
+from mealpy.swarm_based.SSA import OriginalSSA
+
+from cKAN_core_ET0_tuned import KANRegressor
+
+warnings.filterwarnings("ignore")
+
+
+# ======================  用户配置区域  ======================
+INPUT_FOLDER = Path(r"D:\data\RS_LST\ML_merged_1216")
+OUTPUT_DIR = Path(r"D:\data\test\TEST12.22_KAN_SSA_PhysV2_2_Merged")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+SAVE_MODELS = True
+TARGET_COL = "ET"
+FEATURE_COLS = [
+    "TMX", "TMN",
+    "Ra_mm",
+    "LST_Day_merged_Best_reconstructed",
+    "LST_Night_merged_Best_reconstructed"
+]
+
+# === SSA 优化配置 ===
+USE_SSA_OPT = True
+DEFAULT_PARAMS = {
+    "lr": 5e-4,
+    "degree": 2,
+    "h1": 32,
+    "h2": 16,
+    "weight_decay": 1e-4,
+    "lamb_l1": 1e-3
+}
+
+SSA_EPOCH = 15
+SSA_POP_SIZE = 20
+
+# KAN 训练配置（fitness 阶段）
+KAN_BATCH_SIZE = 128
+KAN_MAX_EPOCHS = 60
+KAN_PATIENCE = 12
+
+# 最终训练
+FINAL_MAX_EPOCHS = 120
+FINAL_PATIENCE = 18
+
+# ====== 物理一致性约束 ======
+# 轻量 PDP（fitness 阶段）
+PHYS_GRID_N = 30
+PHYS_BG_MAX = 512
+
+# 快速检查配置（提前淘汰）
+QUICK_CHECK_GRID_N = 5
+QUICK_CHECK_BG_MAX = 256
+
+# 单调性阈值
+PHYS_MONO_THR = 0.60
+
+# 振荡阈值：轻量 baseline 估计 + clip
+USE_BASELINE_THRESH = True
+BASELINE_OSC_MULT = 1.50
+PHYS_OSC_THR_FIXED = 0.02
+OSC_THR_MIN = 0.015
+OSC_THR_MAX = 0.050
+
+# fitness 的硬淘汰返回值
+HARD_REJECT_FITNESS = 1e9
+
+# 软惩罚（仅可行域内排序用）
+SOFT_PENALTY_MARGIN = 0.05
+SOFT_PENALTY_SCALE = 1e-3
+
+# 结构约束
+PENALTY_H2_GT_H1 = 1e2
+
+# ====== SSA 搜索边界（log10） ======
+# [log_lr, degree, h1, h2, log_wd, log_l1]
+LB = [-4.3, 2.0, 16.0, 8.0, -6.0, -5.0]
+UB = [-2.6, 4.0, 96.0, 48.0, -3.0, -1.7]
+
+RANDOM_SEED = 42
+# ============================================================
+
+
+# === 设备检测 ===
+print("\n" + "=" * 60)
+print("=== 环境检测 (Phys-Aware SSA v2.2 MERGED) ===")
+print(f"PyTorch Version: {torch.__version__}")
+if torch.cuda.is_available():
+    DEVICE = torch.device("cuda")
+    print(f"✅ GPU 检测成功: {torch.cuda.get_device_name(0)}")
+else:
+    DEVICE = torch.device("cpu")
+    print("⚠️  警告: 未检测到 GPU，将使用 CPU 运行！")
+print("=" * 60 + "\n")
+
+
+def set_global_seed(seed: int = 42) -> None:
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+
+
+def calculate_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
+    mse = mean_squared_error(y_true, y_pred)
+    rmse = float(np.sqrt(mse))
+    mae = mean_absolute_error(y_true, y_pred)
+    r2 = r2_score(y_true, y_pred)
+    return {"RMSE": rmse, "MAE": float(mae), "R2": float(r2)}
+
+
+def _safe_spearman(x: np.ndarray, y: np.ndarray) -> float:
+    x = np.asarray(x).ravel()
+    y = np.asarray(y).ravel()
+    if len(x) < 3 or np.std(x) < 1e-12 or np.std(y) < 1e-12:
+        return 0.0
+    xr = pd.Series(x).rank().values
+    yr = pd.Series(y).rank().values
+    r = np.corrcoef(xr, yr)[0, 1]
+    return float(0.0 if np.isnan(r) else r)
+
+
+def _oscillation_score(y: np.ndarray) -> float:
+    y = np.asarray(y).ravel()
+    if len(y) < 5:
+        return 0.0
+    d2 = np.diff(y, n=2)
+    num = float(np.mean(np.abs(d2)))
+    denom = float(np.std(y) + 1e-9)
+    return num / denom
+
+
+def _quick_monotonicity_check(
+    model: KANRegressor,
+    X_bg_s: np.ndarray,
+    feature_cols: List[str],
+    grid_n: int = QUICK_CHECK_GRID_N,
+    bg_max: int = QUICK_CHECK_BG_MAX,
+) -> bool:
+    """
+    快速单调性粗筛：仅用少量网格点+小背景样本。
+    用 scaled-space 输出判断方向（只做“明显反号”筛除，避免过严）。
+    """
+    n = X_bg_s.shape[0]
+    if n > bg_max:
+        idx = np.random.choice(n, bg_max, replace=False)
+        X_bg = X_bg_s[idx]
+    else:
+        X_bg = X_bg_s
+
+    grid_norm = np.linspace(-1, 1, grid_n).astype(np.float32)
+
+    for j, feat in enumerate(feature_cols):
+        means = []
+        for val in grid_norm:
+            X_tmp = X_bg.copy()
+            X_tmp[:, j] = val
+            pred = model.predict(X_tmp).ravel()
+            means.append(np.mean(pred))
+
+        # 仅做端点方向判断
+        if feat in ["TMX", "Ra_mm", "LST_Day_merged_Best_reconstructed"]:
+            if means[-1] < means[0]:
+                return False
+        elif feat == "LST_Night_merged_Best_reconstructed":
+            if means[-1] > means[0]:
+                return False
+
+    return True
+
+
+def _light_pdp_metrics(
+    model: KANRegressor,
+    X_bg_s: np.ndarray,
+    x_scaler: MinMaxScaler,
+    y_scaler: MinMaxScaler,
+    feature_cols: List[str],
+    grid_n: int,
+    bg_max: int,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    [合并关键] 采用 1.py 的按特征向量化 PDP：
+      - 对每个特征 j，构造 X_batch 形状 (grid_n * n_bg, n_feat)，一次 predict
+      - 反归一化后 reshape 为 (grid_n, n_bg) 求均值得到 PDP 曲线
+    优点：
+      - 比逐网格循环快很多
+      - 比“全特征全网格一次堆叠”峰值内存更可控
+    """
+    n_samples, n_features = X_bg_s.shape
+
+    if n_samples > bg_max:
+        idx = np.random.choice(n_samples, bg_max, replace=False)
+        X_bg_s = X_bg_s[idx]
+        n_samples = bg_max
+
+    grid_norm = np.linspace(-1, 1, grid_n).astype(np.float32)
+    spearman_map: Dict[str, float] = {}
+    osc_map: Dict[str, float] = {}
+
+    # 基础板：将背景数据复制 grid_n 次
+    X_batch_base = np.tile(X_bg_s, (grid_n, 1))  # (grid_n*n_samples, n_features)
+
+    for j, feat in enumerate(feature_cols):
+        X_batch = X_batch_base.copy()
+        col_values = np.repeat(grid_norm, n_samples)
+        X_batch[:, j] = col_values
+
+        pred_batch_s = model.predict(X_batch)
+        pred_batch = y_scaler.inverse_transform(pred_batch_s.reshape(-1, 1)).ravel()
+        y_curve = pred_batch.reshape(grid_n, n_samples).mean(axis=1)
+
+        dummy = np.zeros((grid_n, n_features), dtype=np.float32)
+        dummy[:, j] = grid_norm
+        grid_real = x_scaler.inverse_transform(dummy)[:, j]
+
+        spearman_map[feat] = _safe_spearman(grid_real, y_curve)
+        osc_map[feat] = _oscillation_score(y_curve)
+
+    return spearman_map, osc_map
+
+
+def _decode_solution(sol: np.ndarray) -> Tuple[float, int, int, int, float, float]:
+    """解码 SSA 向量 -> 超参数（含 h2<=h1 约束）"""
+    log_lr, degree_f, h1_f, h2_f, log_wd, log_l1 = sol
+
+    lr = float(10 ** log_lr)
+    wd = float(10 ** log_wd)
+    l1 = float(10 ** log_l1)
+
+    degree = int(round(degree_f))
+    degree = max(2, min(degree, 4))
+
+    h1 = int(round(h1_f))
+    h2 = int(round(h2_f))
+    h1 = max(16, min(h1, 96))
+    h2 = max(8, min(h2, 48))
+    if h2 > h1:
+        h2 = h1
+
+    return lr, degree, h1, h2, wd, l1
+
+
+def _clip(x: float, lo: float, hi: float) -> float:
+    return float(max(lo, min(hi, x)))
+
+
+def verify_physical_consistency(
+    model: KANRegressor,
+    X_bg_s: np.ndarray,
+    x_scaler: MinMaxScaler,
+    y_scaler: MinMaxScaler,
+    feature_cols: List[str],
+    osc_thr: float,
+    mono_thr: float,
+    grid_n: int = 50,
+    bg_max: int = 1000,
+) -> Dict[str, Any]:
+    """最终模型物理一致性复核（更细网格+更大背景），同样使用向量化 PDP。"""
+    spearman_map, osc_map = _light_pdp_metrics(
+        model=model,
+        X_bg_s=X_bg_s,
+        x_scaler=x_scaler,
+        y_scaler=y_scaler,
+        feature_cols=feature_cols,
+        grid_n=grid_n,
+        bg_max=min(bg_max, X_bg_s.shape[0]),
+    )
+
+    violations: List[str] = []
+
+    for f in ["TMX", "Ra_mm", "LST_Day_merged_Best_reconstructed"]:
+        if f in spearman_map and spearman_map[f] < mono_thr:
+            violations.append(f"{f}: Spearman={spearman_map[f]:.3f} < +{mono_thr:.2f}")
+
+    fneg = "LST_Night_merged_Best_reconstructed"
+    if fneg in spearman_map and spearman_map[fneg] > -mono_thr:
+        violations.append(f"{fneg}: Spearman={spearman_map[fneg]:.3f} > -{mono_thr:.2f}")
+
+    for f, osc in osc_map.items():
+        if osc > osc_thr:
+            violations.append(f"{f}: Osc={osc:.4f} > thr={osc_thr:.4f}")
+
+    return {
+        "spearman": spearman_map,
+        "oscillation": osc_map,
+        "osc_thr": float(osc_thr),
+        "mono_thr": float(mono_thr),
+        "grid_n": int(grid_n),
+        "bg_max": int(min(bg_max, X_bg_s.shape[0])),
+        "violations": violations,
+        "passed": (len(violations) == 0),
+    }
+
+
+def process_one_station(file_path: Path) -> Optional[Dict[str, object]]:
+    print(f"\n{'=' * 80}\n开始处理站点: {file_path.stem}\n{'=' * 80}")
+
+    final_model = None
+
+    try:
+        # ===== 读数据 =====
+        try:
+            df = pd.read_csv(file_path, encoding="utf-8-sig")
+        except Exception:
+            df = pd.read_csv(file_path, encoding="gbk")
+
+        if "date" in df.columns:
+            df["date"] = pd.to_datetime(df["date"])
+            df = df.sort_values("date").reset_index(drop=True)
+
+        missing = [c for c in FEATURE_COLS + [TARGET_COL] if c not in df.columns]
+        if missing:
+            print(f"站点 {file_path.stem} 缺少列: {missing}")
+            return None
+
+        df_clean = df[FEATURE_COLS + [TARGET_COL]].dropna().reset_index(drop=True)
+        if len(df_clean) < 100:
+            print(f"站点 {file_path.stem} 样本不足（{len(df_clean)}），跳过")
+            return None
+
+        X_full = df_clean[FEATURE_COLS].values.astype(np.float32)
+        y_full = df_clean[TARGET_COL].values.astype(np.float32)
+
+        # 时间序列切分 70/15/15
+        n = len(df_clean)
+        train_end = int(n * 0.70)
+        val_end = int(n * 0.85)
+
+        X_train = X_full[:train_end]
+        y_train = y_full[:train_end]
+        X_val = X_full[train_end:val_end]
+        y_val = y_full[train_end:val_end]
+        X_test = X_full[val_end:]
+        y_test = y_full[val_end:]
+
+        print(f"站点 {file_path.stem}: Train={len(X_train)}, Val={len(X_val)}, Test={len(X_test)}")
+
+        # ===== 归一化：X->[-1,1], y->[0,1] =====
+        x_scaler = MinMaxScaler(feature_range=(-1, 1))
+        X_train_s = x_scaler.fit_transform(X_train)
+        X_val_s = x_scaler.transform(X_val)
+        X_test_s = x_scaler.transform(X_test)
+
+        y_scaler = MinMaxScaler(feature_range=(0, 1))
+        y_train_s = y_scaler.fit_transform(y_train.reshape(-1, 1)).ravel()
+        y_val_s = y_scaler.transform(y_val.reshape(-1, 1)).ravel()
+
+        # ===== 轻量 baseline 阈值估计（2.py 主干策略）=====
+        osc_thr = PHYS_OSC_THR_FIXED
+        if USE_BASELINE_THRESH:
+            try:
+                print("Baseline阈值估计（轻量网络+早停）...")
+                base = KANRegressor(
+                    hidden_layer_sizes=(16, 8),
+                    degree=2,
+                    learning_rate=1e-3,
+                    weight_decay=1e-4,
+                    lamb_l1=1e-3,
+                    batch_size=KAN_BATCH_SIZE,
+                    max_epochs=30,
+                    patience=8,
+                    scheduler_patience=6,
+                    device=DEVICE,
+                    random_state=RANDOM_SEED,
+                )
+                base.fit(X_train_s, y_train_s, X_val=X_val_s, y_val=y_val_s)
+
+                _, osc0 = _light_pdp_metrics(
+                    base, X_val_s, x_scaler, y_scaler, FEATURE_COLS,
+                    grid_n=PHYS_GRID_N, bg_max=PHYS_BG_MAX
+                )
+                osc_vals = np.array(list(osc0.values()), dtype=float)
+                est = float(np.nanquantile(osc_vals, 0.75) * BASELINE_OSC_MULT)
+                est = max(est, PHYS_OSC_THR_FIXED)
+                osc_thr = _clip(est, OSC_THR_MIN, OSC_THR_MAX)
+
+                del base
+                if DEVICE.type == "cuda":
+                    torch.cuda.empty_cache()
+                    torch.cuda.synchronize()
+            except Exception as e:
+                print(f"Baseline估计失败: {e}")
+                osc_thr = _clip(PHYS_OSC_THR_FIXED, OSC_THR_MIN, OSC_THR_MAX)
+        else:
+            osc_thr = _clip(PHYS_OSC_THR_FIXED, OSC_THR_MIN, OSC_THR_MAX)
+
+        print(f"物理振荡阈值 osc_thr={osc_thr:.5f}")
+
+        # ===== 缓存背景样本（2.py 策略）=====
+        n_val = X_val_s.shape[0]
+        if n_val > PHYS_BG_MAX:
+            bg_idx_cached = np.random.choice(n_val, PHYS_BG_MAX, replace=False)
+        else:
+            bg_idx_cached = np.arange(n_val)
+        X_bg_cached = X_val_s[bg_idx_cached]
+
+        # ===== SSA 寻优 =====
+        best_lr = DEFAULT_PARAMS["lr"]
+        best_degree = DEFAULT_PARAMS["degree"]
+        best_h1 = DEFAULT_PARAMS["h1"]
+        best_h2 = DEFAULT_PARAMS["h2"]
+        best_wd = DEFAULT_PARAMS["weight_decay"]
+        best_l1 = DEFAULT_PARAMS["lamb_l1"]
+        best_fitness = float("inf")
+
+        if USE_SSA_OPT:
+            print(f"开始 SSA 优化 (Epoch={SSA_EPOCH}, Pop={SSA_POP_SIZE})...")
+
+            def fitness_function(solution):
+                model = None
+                try:
+                    sol = np.asarray(solution, dtype=float)
+                    lr, degree, h1, h2, wd, l1 = _decode_solution(sol)
+
+                    penalty_struct = 0.0
+                    if int(round(sol[3])) > int(round(sol[2])):  # 原始粒子违反 h2<=h1
+                        penalty_struct += PENALTY_H2_GT_H1
+
+                    model = KANRegressor(
+                        hidden_layer_sizes=(h1, h2),
+                        degree=degree,
+                        learning_rate=lr,
+                        weight_decay=wd,
+                        lamb_l1=l1,
+                        batch_size=KAN_BATCH_SIZE,
+                        max_epochs=KAN_MAX_EPOCHS,
+                        patience=KAN_PATIENCE,
+                        scheduler_patience=10,
+                        device=DEVICE,
+                        random_state=RANDOM_SEED,
+                    )
+
+                    model.fit(X_train_s, y_train_s, X_val=X_val_s, y_val=y_val_s)
+                    val_loss = float(model.best_val_loss_)  # scaled-space
+
+                    # 快速单调性粗筛
+                    if not _quick_monotonicity_check(
+                        model, X_bg_cached, FEATURE_COLS,
+                        grid_n=QUICK_CHECK_GRID_N,
+                        bg_max=QUICK_CHECK_BG_MAX,
+                    ):
+                        return HARD_REJECT_FITNESS + penalty_struct
+
+                    # 向量化 PDP（按特征一次预测）
+                    spearman_map, osc_map = _light_pdp_metrics(
+                        model=model,
+                        X_bg_s=X_bg_cached,
+                        x_scaler=x_scaler,
+                        y_scaler=y_scaler,
+                        feature_cols=FEATURE_COLS,
+                        grid_n=PHYS_GRID_N,
+                        bg_max=PHYS_BG_MAX,
+                    )
+
+                    # 硬门槛
+                    for f in ["TMX", "Ra_mm", "LST_Day_merged_Best_reconstructed"]:
+                        if f in spearman_map and spearman_map[f] < PHYS_MONO_THR:
+                            return HARD_REJECT_FITNESS + penalty_struct
+
+                    fneg = "LST_Night_merged_Best_reconstructed"
+                    if fneg in spearman_map and spearman_map[fneg] > -PHYS_MONO_THR:
+                        return HARD_REJECT_FITNESS + penalty_struct
+
+                    for osc in osc_map.values():
+                        if osc > osc_thr:
+                            return HARD_REJECT_FITNESS + penalty_struct
+
+                    # 软惩罚（可行域内排序）
+                    soft_penalty = 0.0
+                    mono_margin = PHYS_MONO_THR * SOFT_PENALTY_MARGIN
+                    osc_margin = osc_thr * SOFT_PENALTY_MARGIN
+
+                    for f in ["TMX", "Ra_mm", "LST_Day_merged_Best_reconstructed"]:
+                        s = spearman_map.get(f, 1.0)
+                        if s < PHYS_MONO_THR + mono_margin:
+                            soft_penalty += (PHYS_MONO_THR + mono_margin - s)
+
+                    sneg = spearman_map.get(fneg, -1.0)
+                    if sneg > -PHYS_MONO_THR - mono_margin:
+                        soft_penalty += (sneg - (-PHYS_MONO_THR - mono_margin))
+
+                    for osc in osc_map.values():
+                        if osc > (osc_thr - osc_margin):
+                            soft_penalty += (osc - (osc_thr - osc_margin)) / max(osc_thr, 1e-9)
+
+                    fitness = val_loss + penalty_struct + SOFT_PENALTY_SCALE * soft_penalty
+                    return fitness
+
+                except Exception as e:
+                    print(f"  [Fitness Error] {str(e)}")
+                    return float("inf")
+
+                finally:
+                    if model is not None:
+                        del model
+                    if DEVICE.type == "cuda":
+                        torch.cuda.empty_cache()
+                        torch.cuda.synchronize()
+
+            problem_dict = {
+                "obj_func": fitness_function,
+                "bounds": FloatVar(lb=LB, ub=UB),
+                "minmax": "min",
+            }
+
+            optimizer = OriginalSSA(epoch=SSA_EPOCH, pop_size=SSA_POP_SIZE)
+            best_agent = optimizer.solve(problem_dict)
+
+            if isinstance(best_agent, (list, tuple)):
+                best_position, best_fitness = best_agent
+            else:
+                best_position = best_agent.solution
+                best_fitness = best_agent.target.fitness
+
+            best_lr, best_degree, best_h1, best_h2, best_wd, best_l1 = _decode_solution(
+                np.asarray(best_position, dtype=float)
+            )
+
+            print(f"SSA 最佳 Fitness: {best_fitness:.6f}")
+            print(f"最优参数: LR={best_lr:.2e}, Deg={best_degree}, H={best_h1}/{best_h2}")
+            print(f"         WD={best_wd:.2e}, L1={best_l1:.2e}")
+
+        else:
+            print("SSA 关闭，使用默认参数。")
+
+        # ===== 最终训练 =====
+        final_model = KANRegressor(
+            hidden_layer_sizes=(best_h1, best_h2),
+            degree=best_degree,
+            learning_rate=best_lr,
+            weight_decay=best_wd,
+            lamb_l1=best_l1,
+            batch_size=KAN_BATCH_SIZE,
+            max_epochs=FINAL_MAX_EPOCHS,
+            patience=FINAL_PATIENCE,
+            scheduler_patience=10,
+            device=DEVICE,
+            random_state=RANDOM_SEED,
+        )
+
+        final_model.fit(X_train_s, y_train_s, X_val=X_val_s, y_val=y_val_s)
+
+        # 测试集
+        pred_test_s = final_model.predict(X_test_s)
+        pred_test = y_scaler.inverse_transform(pred_test_s.reshape(-1, 1)).ravel()
+        test_metrics = calculate_metrics(y_test, pred_test)
+
+        print(f"完成! Test R²={test_metrics['R2']:.4f}, RMSE={test_metrics['RMSE']:.4f}, MAE={test_metrics['MAE']:.4f}")
+
+        # ===== 最终物理一致性复核 =====
+        X_bg_final = np.vstack([X_train_s, X_val_s]) if (len(X_train_s) + len(X_val_s)) > 0 else X_test_s
+        phys_check = verify_physical_consistency(
+            model=final_model,
+            X_bg_s=X_bg_final,
+            x_scaler=x_scaler,
+            y_scaler=y_scaler,
+            feature_cols=FEATURE_COLS,
+            osc_thr=osc_thr,
+            mono_thr=PHYS_MONO_THR,
+            grid_n=50,
+            bg_max=1000,
+        )
+
+        if phys_check["passed"]:
+            print("✅ 物理一致性复核：通过")
+        else:
+            print("⚠️ 物理一致性复核：未通过")
+            for v in phys_check["violations"]:
+                print("   -", v)
+
+        # ===== 保存结果 =====
+        res: Dict[str, object] = {
+            "Station": file_path.stem,
+            "Algorithm": "ChebyKAN_SSA_PhysAware_v2.2_Merged",
+            "learning_rate": float(best_lr),
+            "degree": int(best_degree),
+            "hidden_layers": (int(best_h1), int(best_h2)),
+            "weight_decay": float(best_wd),
+            "lamb_l1": float(best_l1),
+            "RMSE": float(test_metrics["RMSE"]),
+            "MAE": float(test_metrics["MAE"]),
+            "R2": float(test_metrics["R2"]),
+            "phys_passed": bool(phys_check["passed"]),
+            "phys_violation_count": int(len(phys_check["violations"])),
+        }
+
+        for f in FEATURE_COLS:
+            res[f"phys_spearman__{f}"] = float(phys_check["spearman"].get(f, np.nan))
+            res[f"phys_osc__{f}"] = float(phys_check["oscillation"].get(f, np.nan))
+        res["phys_osc_thr"] = float(phys_check["osc_thr"])
+        res["phys_mono_thr"] = float(phys_check["mono_thr"])
+
+        res["search_encoding"] = "[log_lr, degree, h1, h2, log_wd, log_l1]"
+        res["search_LB"] = str(LB)
+        res["search_UB"] = str(UB)
+
+        if SAVE_MODELS:
+            model_dir = OUTPUT_DIR / "models"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            save_path = model_dir / f"{file_path.stem}_kan_tuned_v2.2_merged.pth"
+
+            torch.save(
+                {
+                    "model_state_dict": final_model.model_.state_dict(),
+                    "x_scaler": x_scaler,
+                    "y_scaler": y_scaler,
+                    "feature_cols": FEATURE_COLS,
+                    "target_col": TARGET_COL,
+                    "best_params": {
+                        "learning_rate": float(best_lr),
+                        "degree": int(best_degree),
+                        "hidden_layers": (int(best_h1), int(best_h2)),
+                        "weight_decay": float(best_wd),
+                        "lamb_l1": float(best_l1),
+                        "search_space": {
+                            "encoding": "[log_lr, degree, h1, h2, log_wd, log_l1]",
+                            "LB": LB,
+                            "UB": UB,
+                        },
+                        "phys_constraints": {
+                            "mono_thr": float(PHYS_MONO_THR),
+                            "osc_thr": float(osc_thr),
+                            "osc_thr_clip": [OSC_THR_MIN, OSC_THR_MAX],
+                            "fitness_grid_n": int(PHYS_GRID_N),
+                            "fitness_bg_max": int(PHYS_BG_MAX),
+                            "quick_check_grid_n": int(QUICK_CHECK_GRID_N),
+                            "quick_check_bg_max": int(QUICK_CHECK_BG_MAX),
+                            "final_check_grid_n": 50,
+                            "final_check_bg_max": 1000,
+                        },
+                    },
+                    "test_metrics": test_metrics,
+                    "physical_check": phys_check,
+                    "optimization_version": "v2.2_merged",
+                    "optimization_features": [
+                        "lightweight_baseline",
+                        "quick_monotonicity_check",
+                        "cached_background_samples",
+                        "vectorized_pdp_per_feature",
+                        "memory_optimization_finally_cleanup",
+                    ],
+                },
+                save_path,
+            )
+            print(f"✅ 模型已保存: {save_path}")
+
+        return res
+
+    except Exception as e:
+        print(f"❌ 站点 {file_path.stem} 处理失败: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+    finally:
+        try:
+            if final_model is not None:
+                del final_model
+        except Exception:
+            pass
+        if DEVICE.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+
+
+def main():
+    set_global_seed(RANDOM_SEED)
+
+    out_csv = OUTPUT_DIR / "results_ssa_physaware_v2.2_merged.csv"
+    all_results: List[Dict[str, object]] = []
+
+    files = sorted(INPUT_FOLDER.glob("*.csv"))
+    if not files:
+        raise FileNotFoundError(f"未在 {INPUT_FOLDER} 找到 CSV 文件")
+
+    print("\n" + "=" * 80)
+    print(f"共检测到 {len(files)} 个站点文件")
+    print("=" * 80)
+    print("\n【性能优化特性 v2.2 MERGED】")
+    print("  ✅ 轻量baseline估计（小网络+早停）")
+    print("  ✅ 提前淘汰（quick monotonicity check）")
+    print("  ✅ 背景样本缓存（避免重复采样）")
+    print("  ✅ PDP向量化（按特征一次大batch预测）")
+    print("  ✅ finally清理 + CUDA同步")
+    print("=" * 80 + "\n")
+
+    for idx, fp in enumerate(files, 1):
+        print(f"\n[{idx}/{len(files)}] 处理中...")
+        res = process_one_station(fp)
+        if res is not None:
+            all_results.append(res)
+
+        if all_results:
+            pd.DataFrame(all_results).to_csv(out_csv, index=False, encoding="utf-8-sig")
+            print(f"  ⏸️  中间结果已保存（当前 {len(all_results)} 个站点）")
+
+    print("\n" + "=" * 80)
+    print("🎉 全部完成！")
+    print("=" * 80)
+    print(f"  📊 结果汇总: {out_csv}")
+    print(f"  ✅ 成功处理: {len(all_results)}/{len(files)} 个站点")
+
+    if all_results:
+        df_summary = pd.DataFrame(all_results)
+        print(f"\n  📈 性能统计:")
+        print(f"     平均 R²  : {df_summary['R2'].mean():.4f}")
+        print(f"     平均 RMSE: {df_summary['RMSE'].mean():.4f}")
+        print(f"     平均 MAE : {df_summary['MAE'].mean():.4f}")
+
+        if "phys_passed" in df_summary.columns:
+            pass_rate = df_summary["phys_passed"].sum() / len(df_summary) * 100
+            print(f"     物理一致性通过率: {pass_rate:.1f}%")
+
+    print("=" * 80 + "\n")
+
+
+if __name__ == "__main__":
+    main()
