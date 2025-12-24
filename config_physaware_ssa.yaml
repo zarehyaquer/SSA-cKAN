@@ -1,10 +1,17 @@
 # Data paths and runtime control
 data:
   input_folder: "D:\\data\\RS_LST\\ML_merged_1216"
-  output_dir: "D:\\data\\test\\TEST12.22_KAN_SSA_PhysV2_2_Merged"
+  output_dir: "D:\\data\\test\\TEST12.24_KAN_SSA1224"
   save_models: true
+  save_predictions: true
+  save_predictions_splits: [ "test" ]   # 也可以 ["train","val","test"]
   random_seed: 42
   device: "auto"  # one of [auto, cuda, cpu]
+  split:
+    train: 0.70
+    val: 0.10
+    test: 0.20
+  min_samples: 100
 
 # Feature and target columns
 features:
@@ -22,7 +29,8 @@ features:
       - "LST_Day_merged_Best_reconstructed"
     negative:
       - "LST_Night_merged_Best_reconstructed"
-    free: []
+    free:
+      - "TMN"   # 不做单调约束，只做振荡约束
 
 # KAN model defaults and training parameters
 model:
@@ -39,10 +47,11 @@ model:
     patience: 12
     final_max_epochs: 120 # Final training
     final_patience: 18
+    scheduler_patience: 10
 
 # Sparrow Search Algorithm hyperparameters
 ssa:
-  enabled: true
+  enabled: False
   epoch: 15
   pop_size: 20
   bounds:
@@ -56,6 +65,7 @@ physics:
   pdp:
     grid_n: 30
     bg_max: 512
+    use_quick_check: true
     quick_check_grid_n: 5
     quick_check_bg_max: 256
     final_grid_n: 50
