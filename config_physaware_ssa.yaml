@@ -1,0 +1,72 @@
+# Data paths and runtime control
+data:
+  input_folder: "D:\\data\\RS_LST\\ML_merged_1216"
+  output_dir: "D:\\data\\test\\TEST12.22_KAN_SSA_PhysV2_2_Merged"
+  save_models: true
+  random_seed: 42
+  device: "auto"  # one of [auto, cuda, cpu]
+
+# Feature and target columns
+features:
+  target_col: "ET"
+  feature_cols:
+    - "TMX"
+    - "TMN"
+    - "Ra_mm"
+    - "LST_Day_merged_Best_reconstructed"
+    - "LST_Night_merged_Best_reconstructed"
+  monotonic:
+    positive:
+      - "TMX"
+      - "Ra_mm"
+      - "LST_Day_merged_Best_reconstructed"
+    negative:
+      - "LST_Night_merged_Best_reconstructed"
+    free: []
+
+# KAN model defaults and training parameters
+model:
+  default_params:
+    lr: 5.0e-4
+    degree: 2
+    h1: 32
+    h2: 16
+    weight_decay: 1.0e-4
+    lamb_l1: 1.0e-3
+  training:
+    batch_size: 128
+    max_epochs: 60        # SSA fitness stage
+    patience: 12
+    final_max_epochs: 120 # Final training
+    final_patience: 18
+
+# Sparrow Search Algorithm hyperparameters
+ssa:
+  enabled: true
+  epoch: 15
+  pop_size: 20
+  bounds:
+    lb: [-4.3, 2.0, 16.0, 8.0, -6.0, -5.0]   # [log_lr, degree, h1, h2, log_wd, log_l1]
+    ub: [-2.6, 4.0, 96.0, 48.0, -3.0, -1.7]
+  penalty_h2_gt_h1: 100.0
+
+# Physical consistency constraints
+physics:
+  mono_thr: 0.60
+  pdp:
+    grid_n: 30
+    bg_max: 512
+    quick_check_grid_n: 5
+    quick_check_bg_max: 256
+    final_grid_n: 50
+    final_bg_max: 1000
+  oscillation:
+    use_baseline_thresh: true
+    baseline_osc_mult: 1.50
+    fixed_osc_thr: 0.02
+    osc_thr_min: 0.015
+    osc_thr_max: 0.050
+  soft_penalty:
+    margin: 0.05
+    scale: 1.0e-3
+  hard_reject_fitness: 1.0e9
